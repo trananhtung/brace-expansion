@@ -106,14 +106,57 @@ fn deep_nesting_does_not_abort() {
     // stack (without the cap, ~2000 frames overflow a 2 MiB test-thread stack). A
     // sweep up to 200_000 levels was verified manually to also not abort.
     let deep = format!("{}b{}", "{a,".repeat(2000), "}".repeat(2000));
-    assert!(!expand(&deep).is_empty());
+    assert_eq!(expand(&deep).len(), 2001);
     // sequential braces recurse via `post`; bound the cross-product with a small max
     let seq = "{a,b}".repeat(2000);
-    assert!(!expand_with_max(&seq, 50).is_empty());
+    assert_eq!(expand_with_max(&seq, 50).len(), 50);
 }
 
 #[test]
 fn dollar_is_literal() {
     // `${...}` looks like a shell variable, so it is not expanded
     assert_eq!(expand("${1,2}"), ["${1,2}"]);
+}
+
+// Regression (#2): the dangling-close rewrite (`{a},b}` -> `a}` / `b`) must inherit
+// the caller's top-level flag instead of forcing it. Below the top level an empty
+// expansion has to survive so it can combine with an outer prefix. Expected values
+// are the output of the npm package (brace-expansion 5.1.6).
+#[test]
+fn dangling_close_rewrite_keeps_nested_empty_expansions() {
+    assert_eq!(expand("{a,}{{}}}a}a,}"), ["a{}}}a}a", "a", "{}}}a}a"]);
+    assert_eq!(expand("{x,}{a},}"), ["xa}", "x", "a}"]);
+    assert_eq!(expand("{x,y}{a},b}"), ["xa}", "xb", "ya}", "yb"]);
+    // at the top level the empty expansion is still dropped
+    assert_eq!(expand("{a},}"), ["a}"]);
+    assert_eq!(expand("{{}},}"), ["{}}"]);
+    // the rewrite itself
+    assert_eq!(expand("{a},b}"), ["a}", "b"]);
+    assert_eq!(expand("x{a},b}y"), ["xa}y", "xby"]);
+    assert_eq!(expand("{a}{b},c}"), ["a}{b}", "c"]);
+    assert_eq!(expand("a{b}c,d}e"), ["ab}ce", "ade"]);
+}
+
+// Regression (#1): every comma-less group ahead of a dangling `}` used to expand the
+// tail and then throw it away, doubling the work per group, so ~100 bytes of input
+// ran for minutes while producing 64 results. Run on a worker thread with a generous
+// deadline: the fixed code takes well under a millisecond, the old code never ends.
+#[test]
+fn dangling_close_rewrite_is_not_exponential() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let pattern = format!("{}{}{}", "{a}".repeat(100), "{x,y}".repeat(6), ",}");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(expand(&pattern));
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("expand() did not finish: exponential blowup in the dangling-close rewrite");
+    assert_eq!(result.len(), 64);
+    let head = format!("a}}{}", "{a}".repeat(99));
+    assert_eq!(result[0], format!("{head}xxxxxx"));
+    assert_eq!(result[63], format!("{head}yyyyyy"));
 }
