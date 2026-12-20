@@ -18,7 +18,7 @@
 //! ```
 
 #![no_std]
-#![doc(html_root_url = "https://docs.rs/brace-expansion/0.1.0")]
+#![doc(html_root_url = "https://docs.rs/brace-expansion/0.1.2")]
 // Index arithmetic mirrors balanced-match's `-1`/`indexOf` logic; every cast is on a
 // value already bounded by the input length.
 #![allow(
@@ -277,15 +277,21 @@ fn expand_inner(s: &str, max: usize, is_top: bool, depth: u32) -> Vec<String> {
         return vec![s.to_string()];
     };
 
-    let post = if post_str.is_empty() {
-        vec![String::new()]
-    } else {
-        expand_inner(&post_str, max, false, depth + 1)
+    // The tail is expanded lazily: the dangling-close rewrite below re-expands the
+    // whole string and never uses it, so computing it up front would double the work
+    // at every comma-less group (exponential time on inputs like `{a}{a}…{x,y},}`).
+    let expand_post = || {
+        if post_str.is_empty() {
+            vec![String::new()]
+        } else {
+            expand_inner(&post_str, max, false, depth + 1)
+        }
     };
 
     let mut expansions: Vec<String> = Vec::new();
 
     if pre.ends_with('$') {
+        let post = expand_post();
         for p in post.iter().take(max) {
             expansions.push(format!("{pre}{{{body}}}{p}"));
         }
@@ -300,10 +306,15 @@ fn expand_inner(s: &str, max: usize, is_top: bool, depth: u32) -> Vec<String> {
     if !is_sequence && !is_options {
         if has_dangling_close(&post_str) {
             let rebuilt = format!("{pre}{{{body}{ESC_CLOSE}{post_str}");
-            return expand_inner(&rebuilt, max, true, depth + 1);
+            // The rewritten string stands in for `s`, so it inherits `is_top` rather
+            // than forcing it: below the top level its empty expansions must survive
+            // to combine with an outer prefix (`{a,}{{}}}a}a,}` yields a bare `a`).
+            return expand_inner(&rebuilt, max, is_top, depth + 1);
         }
         return vec![s.to_string()];
     }
+
+    let post = expand_post();
 
     let n: Vec<String> = if is_sequence {
         body.split("..").map(ToString::to_string).collect()
